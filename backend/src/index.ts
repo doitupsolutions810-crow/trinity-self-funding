@@ -1,5 +1,6 @@
 /**
- * Trinity Self-Funding Loop - cost metering + calibration-weighted funding.
+ * Trinity Self-Funding - cost metering + calibration-weighted funding.
+ * Evolution: budget envelopes by stance + spend-check caps.
  */
 import express from "express";
 import cors from "cors";
@@ -30,7 +31,13 @@ interface Treasury { balanceTokenHours: number; credits: { ts: number; amount: n
 interface Listing { id: string; programId: string; title: string; priceTokenHours: number; sold: number; createdAt: number; }
 
 const costs: CostEntry[] = readJSON<CostEntry[]>("costs/log.json", []);
-let treasury: Treasury = readJSON<Treasury>("treasury.json", { balanceTokenHours: 10, credits: [{ ts: Date.now(), amount: 10, note: "genesis grant" }] });
+let treasury: Treasury = readJSON<Treasury>("treasury.json", {
+  balanceTokenHours: 10,
+  credits: [{ ts: Date.now(), amount: 10, note: "genesis grant" }],
+});
+const envelopes = readJSON<{ pursue: number; revisit: number; park: number }>("envelopes.json", {
+  pursue: 5, revisit: 2, park: 0.5,
+});
 
 function recordCost(e: Omit<CostEntry, "ts">) {
   const entry = { ...e, ts: Date.now() };
@@ -87,13 +94,11 @@ app.post("/api/chamber/run", (req, res) => {
 });
 
 app.get("/api/metering/summary", (req, res) => res.json(costSummary(req.query.hours ? Number(req.query.hours) : 168)));
-
 app.get("/api/treasury", (_req, res) => {
   const summary = costSummary(24);
   const burnPerDay = summary.tokenHours;
   res.json({ balanceTokenHours: treasury.balanceTokenHours, burnLast24h: burnPerDay, runwayDays: burnPerDay > 0 ? treasury.balanceTokenHours / burnPerDay : null, credits: treasury.credits.slice(-10) });
 });
-
 app.post("/api/treasury/credit", (req, res) => {
   const amount = Number(req.body?.amount) || 0;
   const note = (req.body?.note as string) || "manual credit";
@@ -103,13 +108,11 @@ app.post("/api/treasury/credit", (req, res) => {
   writeJSON("treasury.json", treasury);
   res.json(treasury);
 });
-
 app.get("/api/programs", (_req, res) => res.json(loadPrograms().sort((a, b) => b.evPerTokenHour - a.evPerTokenHour)));
 app.get("/api/outputs", (_req, res) => {
   const files = fs.readdirSync(path.join(DATA, "outputs")).filter((f) => f.endsWith(".json"));
   res.json(files.map((f) => readJSON(`outputs/${f}`, null)).filter(Boolean));
 });
-
 app.get("/api/treasury/break-even", (_req, res) => {
   const summary = costSummary(168);
   const programs = loadPrograms();
@@ -119,9 +122,7 @@ app.get("/api/treasury/break-even", (_req, res) => {
   const pricePerReport = 0.05;
   res.json({ weeklyBurnTokenHours: weeklyBurn, avgChamberCostTokenHours: avgCost, avgEVPerTokenHour: avgEV, assumedPricePerReport: pricePerReport, reportsPerWeekToBreakEven: pricePerReport > 0 ? weeklyBurn / pricePerReport : null, solvent: treasury.balanceTokenHours > weeklyBurn, balance: treasury.balanceTokenHours });
 });
-
 app.get("/api/marketplace", (_req, res) => res.json(readJSON<Listing[]>("marketplace.json", [])));
-
 app.post("/api/marketplace/list", (req, res) => {
   const { programId, priceTokenHours = 0.05 } = req.body || {};
   const programs = loadPrograms();
@@ -134,7 +135,6 @@ app.post("/api/marketplace/list", (req, res) => {
   writeJSON("marketplace.json", listings);
   res.json(listing);
 });
-
 app.post("/api/marketplace/buy", (req, res) => {
   const { listingId } = req.body || {};
   const listings = readJSON<Listing[]>("marketplace.json", []);
@@ -146,6 +146,31 @@ app.post("/api/marketplace/buy", (req, res) => {
   writeJSON("marketplace.json", listings);
   writeJSON("treasury.json", treasury);
   res.json({ purchased: listing, treasury: treasury.balanceTokenHours, note: "Simulated sale. Revenue credited." });
+});
+
+// Evolution: budget envelopes + spend caps by stance
+app.get("/api/treasury/envelopes", (_req, res) => {
+  res.json({ envelopes, balance: treasury.balanceTokenHours, note: "Per-stance spend caps in token-hours. Park is near-zero by design." });
+});
+app.post("/api/treasury/envelopes", (req, res) => {
+  const body = req.body || {};
+  if (body.pursue != null) envelopes.pursue = Number(body.pursue);
+  if (body.revisit != null) envelopes.revisit = Number(body.revisit);
+  if (body.park != null) envelopes.park = Number(body.park);
+  writeJSON("envelopes.json", envelopes);
+  res.json(envelopes);
+});
+app.post("/api/treasury/spend-check", (req, res) => {
+  const { stance = "revisit", costTokenHours = 0.001 } = req.body || {};
+  const cap = (envelopes as any)[stance] ?? envelopes.revisit;
+  const cost = Number(costTokenHours) || 0;
+  const allowed = treasury.balanceTokenHours >= cost && cost <= cap && stance !== "park";
+  res.json({
+    allowed, stance, cost, cap, balance: treasury.balanceTokenHours,
+    reason: !allowed
+      ? treasury.balanceTokenHours < cost ? "insufficient balance" : cost > cap ? "over envelope cap" : "park stance is not spendable"
+      : "within envelope",
+  });
 });
 
 app.listen(PORT, () => console.log(`Trinity Self-Funding on :${PORT} - treasury ${treasury.balanceTokenHours.toFixed(4)} token-hours`));
